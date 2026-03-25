@@ -1,0 +1,135 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  sentinel_main_tree.xml
+  RoboMaster 2026 哨兵机器人战术决策行为树 (3V3)
+
+  架构:
+    Parallel (全天候并行)
+    ├── Update             : 持续订阅 ROS 2 Topic, 将数据刷入黑板 (始终 RUNNING)
+    └── Repeat(-1)         : 无限循环战术执行
+        └── Sequence (Game_Gate)
+              ├── CheckGameStarted : game_status==4 才放行, 否则等待
+              └── ReactiveFallback (Combat_Brain)
+                    ├── 左分支: 保命 - hp 过低时撤退至补给区
+                    └── 右分支: 前往控制区中心占点
+
+  黑板变量 (由 Update 节点持续刷新):
+    - hp                          : 当前血量 (0-400, double)
+    - ltime                       : 比赛剩余时间 (0-500, double)
+    - rfid_zx                     : RFID 增效区状态 (0/1, int)
+    - rfid_bj                     : RFID 补给区状态 (0/1, int)
+    - game_status                 : 比赛阶段 (0-5, int)
+    - supply_zone_center_pose     : 补给区中心坐标 (PoseStamped)
+    - control_zone_center_pose    : 控制区中心坐标 (PoseStamped)
+
+  执行流程:
+    占领控制区后通过长 Sleep 驻守, ReactiveFallback 在 HP 下降时可打断驻守触发撤退
+-->
+<root BTCPP_format="4" main_tree_to_execute="SentinelMainTree">
+
+  <BehaviorTree ID="SentinelMainTree">
+    <Parallel success_count="2" failure_count="1" name="Main_Parallel">
+
+      <!-- ================================================================ -->
+      <!-- 分支 1: 状态更新 (持续刷新黑板, 始终 RUNNING)                     -->
+      <!-- 订阅 ROS 2 Topic: hp, game_time, rfid_zx, rfid_bj, game_status  -->
+      <!-- 解析静态坐标: supply_zone, control_zone                           -->
+      <!-- ================================================================ -->
+      <Update name="Status_Update"
+              hp_topic="/referee/hp"
+              time_topic="/referee/game_time"
+              rfid_zx_topic="/referee/rfid_zx"
+              rfid_bj_topic="/referee/rfid_bj"
+              game_status_topic="/referee/game_status"
+              supply_zone_pose_str="-2.0;0.0;0.0;0.0;0.0;0.0;1.0"
+              control_zone_pose_str="5.0;0.0;0.0;0.0;0.0;0.0;1.0"
+              hp="{hp}"
+              ltime="{ltime}"
+              rfid_zx="{rfid_zx}"
+              rfid_bj="{rfid_bj}"
+              game_status="{game_status}"
+              supply_zone_center_pose="{supply_zone_center_pose}"
+              control_zone_center_pose="{control_zone_center_pose}"/>
+
+      <!-- ================================================================ -->
+      <!-- 分支 2: 战术执行 (无限循环)                                       -->
+      <!-- ================================================================ -->
+      <Repeat num_cycles="-1" name="Tactical_Loop">
+        <Sequence name="Game_Gate">
+
+          <!-- 门控: 比赛阶段 == 4 才放行, 否则等待下一轮 tick -->
+          <CheckGameStarted game_status="{game_status}"
+                            target_status="4"
+                            name="Is_Game_Started"/>
+
+          <ReactiveFallback name="Combat_Brain">
+
+          <!-- ============================================================ -->
+          <!-- 左分支 (高优先级): 保命                                       -->
+          <!--   触发: hp <= 阈值 (hp_threshold)                             -->
+          <!--   流程: 关小陀螺 -> 导航补给区 -> 驻留等待回血              -->
+          <!-- ============================================================ -->
+          <Sequence name="Emergency_Retreat">
+
+            <!-- 条件: 读取黑板 {hp}, 判断是否 <= 阈值 -->
+            <CheckHP hp="{hp}"
+                     hp_threshold="140"
+                     name="Is_HP_Low"/>
+
+            <!-- 撤退前关闭小陀螺, 恢复正常运动模式 -->
+            <SetMoveMode mode="1" name="Disable_Spin"/>
+
+            <!-- 导航至补给区中心 (NavigateToPose SUCCESS 即视为到达) -->
+            <NavigateToPose goal="{supply_zone_center_pose}"
+                            server_name="navigate_to_pose"
+                            name="Nav_To_Supply"/>
+
+            <!-- 驻留等待回血 4 秒 -->
+            <Sleep msec="4000"
+                   name="Wait_Healing"/>
+
+          </Sequence>
+
+          <!-- ============================================================ -->
+          <!-- 右分支: 前往控制区中心占点                                     -->
+          <!--   流程: 开避障 -> 导航控制区中心 -> 关避障 -> 开小陀螺 -> 驻守 -->
+          <!-- ============================================================ -->
+          <Sequence name="Occupy_Control_Zone">
+
+            <!-- 开启避障 (导航途中安全避开障碍物) -->
+            <ToggleObstacleAvoidance enable="true"
+                                     controller_server_name="controller_server"
+                                     critic_scale_enabled="10.0"
+                                     name="Enable_Avoidance"/>
+
+            <!-- 导航至控制区中心 (NavigateToPose SUCCESS 即视为到达) -->
+            <NavigateToPose goal="{control_zone_center_pose}"
+                            server_name="navigate_to_pose"
+                            name="Nav_To_Control"/>
+
+            <!-- 到达控制区中心后关闭避障 (防止被敌方挤出控制区) -->
+            <ToggleObstacleAvoidance enable="false"
+                                     controller_server_name="controller_server"
+                                     critic_scale_disabled="0.0"
+                                     name="Disable_Avoidance"/>
+
+            <!-- 驻守前开启小陀螺旋转增强防御 -->
+            <SetMoveMode mode="0" name="Enable_Spin"/>
+
+            <!-- 驻守控制区: 长时间 Sleep 保持 RUNNING 状态,
+                 防止 Repeat(-1) 重新触发导航.
+                 ReactiveFallback 可在 HP 下降时打断此 Sleep 切换到撤退分支.
+                 600000ms = 10 分钟, 足以覆盖整场比赛 -->
+            <Sleep msec="600000"
+                   name="Hold_Control_Zone"/>
+
+          </Sequence>
+
+        </ReactiveFallback>
+        </Sequence>
+      </Repeat>
+
+    </Parallel>
+  </BehaviorTree>
+
+</root>

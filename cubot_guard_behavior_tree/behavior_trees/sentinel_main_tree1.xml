@@ -1,0 +1,83 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<root BTCPP_format="4" main_tree_to_execute="SentinelMainTree">
+
+  <BehaviorTree ID="SentinelMainTree">
+    <Parallel success_count="2" failure_count="1" name="Main_Parallel">
+
+      <Update name="Status_Update"
+              hp_topic="/referee/hp"
+              time_topic="/referee/game_time"
+              rfid_zx_topic="/referee/rfid_zx"
+              rfid_bj_topic="/referee/rfid_bj"
+              game_status_topic="/referee/game_status"
+              supply_zone_pose_str="-2.0;0.0;0.0;0.0;0.0;0.0;1.0"
+              control_zone_pose_str="5.0;0.0;0.0;0.0;0.0;0.0;1.0"
+              hp="{hp}"
+              ltime="{ltime}"
+              rfid_zx="{rfid_zx}"
+              rfid_bj="{rfid_bj}"
+              game_status="{game_status}"
+              supply_zone_center_pose="{supply_zone_center_pose}"
+              control_zone_center_pose="{control_zone_center_pose}"/>
+
+      <Repeat num_cycles="-1" name="Tactical_Loop">
+        
+        <Fallback name="Game_Gate_Fallback">
+          <Sequence name="Game_Gate">
+
+            <CheckGameStarted game_status="{game_status}"
+                              target_status="4"
+                              name="Is_Game_Started"/>
+
+            <ReactiveFallback name="Combat_Brain">
+
+              <Sequence name="Emergency_Retreat">
+                <CheckHP hp="{hp}"
+                         hp_threshold="140"
+                         name="Is_HP_Low"/>
+
+                <!-- 撤退前关闭小陀螺, 恢复正常运动模式 -->
+                <SetMoveMode mode="1" name="Disable_Spin"/>
+
+                <NavigateToPose goal="{supply_zone_center_pose}"
+                                server_name="navigate_to_pose"
+                                name="Nav_To_Supply"/>
+
+                <Sleep msec="4000"
+                       name="Wait_Healing"/>
+              </Sequence>
+
+              <Sequence name="Occupy_Control_Zone">
+                <ToggleObstacleAvoidance enable="true"
+                                         controller_server_name="controller_server"
+                                         critic_scale_enabled="10.0"
+                                         name="Enable_Avoidance"/>
+
+                <NavigateToPose goal="{control_zone_center_pose}"
+                                server_name="navigate_to_pose"
+                                name="Nav_To_Control"/>
+
+                <ToggleObstacleAvoidance enable="false"
+                                         controller_server_name="controller_server"
+                                         critic_scale_disabled="0.0"
+                                         name="Disable_Avoidance"/>
+
+                <!-- 驻守前开启小陀螺旋转增强防御 -->
+                <SetMoveMode mode="0" name="Enable_Spin"/>
+
+                <Sleep msec="600000"
+                       name="Hold_Control_Zone"/>
+              </Sequence>
+
+            </ReactiveFallback>
+          </Sequence>
+
+          <Sleep msec="100" name="Wait_For_Game_Start"/>
+
+        </Fallback>
+      </Repeat>
+
+    </Parallel>
+  </BehaviorTree>
+
+</root>
